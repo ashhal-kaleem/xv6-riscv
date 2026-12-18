@@ -28,6 +28,24 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+// Current global tick count.  tickslock is taken and released here,
+// before any process lock: sys_pause() takes tickslock and then a
+// process lock (via sleep_prepare()), so acquiring tickslock while
+// holding p->lock would invert that order.  Every timestamp capture
+// below therefore reads the tick count first and stamps the process
+// afterwards under p->lock; the value can be a tick stale by the
+// time it is stored, which is immaterial at tick granularity.
+static uint
+mlfq_now(void)
+{
+  uint now;
+
+  acquire(&tickslock);
+  now = ticks;
+  release(&tickslock);
+  return now;
+}
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -113,6 +131,8 @@ static struct proc *
 allocproc(void)
 {
   struct proc *p;
+  // Read before taking any p->lock (see mlfq_now()).
+  uint now = mlfq_now();
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -128,12 +148,13 @@ found:
   p->pid = allocpid();
 
   // MLFQ state: new processes start in the highest-priority queue.
-  // (ctime itself is stamped in a later step; initialise it here so a
-  // reused proc slot never exposes the previous occupant's values.)
+  // Stamp ctime and clear the counters here, under p->lock and
+  // before the slot becomes USED, so a reused proc slot never
+  // exposes the previous occupant's values.
   p->mlfq_level = 0;
   p->ticks_in_level = 0;
   p->wait_ticks = 0;
-  p->ctime = 0;
+  p->ctime = now;
   p->first_run = -1;
   p->etime = 0;
   p->total_wait = 0;
@@ -373,6 +394,12 @@ kexit(int status)
   end_op();
   p->cwd = 0;
 
+  // Exit timestamp, read before wait_lock/p->lock (see mlfq_now())
+  // and stored below with the transition to ZOMBIE, so a parent
+  // inspecting the zombie via getpinfo() sees a consistent etime
+  // and turnaround_time.
+  uint now = mlfq_now();
+
   acquire(&wait_lock);
 
   // Give any children to init.
@@ -389,6 +416,7 @@ kexit(int status)
   if (mlfq_remove(p))
     panic("kexit: queued proc");
   p->xstate = status;
+  p->etime = now;
   p->state = ZOMBIE;
 
   release(&wait_lock);
@@ -503,6 +531,8 @@ scheduler(void)
     // somehow is not, drop the stale entry rather than dispatch a
     // non-RUNNABLE process or requeue it in a state that must not
     // be queued.
+    // Read the tick count before p->lock (see mlfq_now()).
+    uint now = mlfq_now();
     acquire(&p->lock);
     if (p->state != RUNNABLE) {
       release(&p->lock);
@@ -511,9 +541,15 @@ scheduler(void)
 
     // Switch to chosen process.  It is the process's job
     // to release its lock and then reacquire it
-    // before jumping back to us.
+    // before jumping back to us.  Count every dispatch as a
+    // context switch in, and stamp first_run once, so
+    // response_time = first_run - ctime is available from the
+    // first time the process runs.
     p->state = RUNNING;
     p->wait_ticks = 0;
+    if (p->first_run < 0)
+      p->first_run = (int)now;
+    p->num_switches++;
     c->proc = p;
     swtch(&c->context, &p->context);
 
@@ -600,6 +636,13 @@ mlfq_timer_tick(void)
 
   acquire(&p->lock);
   p->ticks_in_level++;
+  // Charge the running process one tick of CPU time.  This is
+  // sampling at tick granularity: a process that blocks or yields
+  // part-way through a tick is not charged for the partial tick,
+  // and one dispatched just before a tick is charged a whole one.
+  // Over a workload the totals track real CPU time closely enough
+  // for waiting/turnaround comparisons.
+  p->total_run++;
 
   if (p->ticks_in_level >= mlfq_quantum(p->mlfq_level)) {
     int new_level = p->mlfq_level + 1;
@@ -658,6 +701,12 @@ mlfq_age(void)
     acquire(&p->lock);
     if (p->state == RUNNABLE) {
       p->wait_ticks++;
+      // Cumulative waiting time: one tick per global tick spent
+      // RUNNABLE but not running.  Unlike wait_ticks this is never
+      // reset, so waiting_time survives promotion and dispatch.
+      // SLEEPING processes are not charged: they wait for an
+      // event, not for the CPU.
+      p->total_wait++;
       if (p->wait_ticks > MLFQ_AGE_LIMIT) {
         p->wait_ticks = 0;
         if (p->mlfq_level > 0) {
@@ -705,6 +754,11 @@ mlfq_boost(void)
     acquire(&p->lock);
     if (p->state == RUNNABLE || p->state == RUNNING ||
         p->state == SLEEPING) {
+      // A boost tick runs instead of that tick's aging step (see
+      // trap.c), so charge RUNNABLE processes their waiting tick
+      // here to keep total_wait counting every tick.
+      if (p->state == RUNNABLE)
+        p->total_wait++;
       p->wait_ticks = 0;
       p->ticks_in_level = 0;
       if (p->mlfq_level != 0)
@@ -768,27 +822,16 @@ mlfq_fill_pinfo(struct proc *p, struct pinfo *info, uint now)
   info->num_switches = p->num_switches;
   info->response_time =
       (p->first_run >= 0) ? p->first_run - (int)p->ctime : -1;
-  if (p->etime != 0)
+  // ctime (and, for a very short-lived process, etime) can
+  // legitimately be 0 early in boot, so decide from the state,
+  // not from whether the timestamps are non-zero: a zombie's
+  // turnaround is final, a live process's is so far.
+  if (p->state == ZOMBIE)
     info->turnaround_time = (int)(p->etime - p->ctime);
-  else if (p->ctime != 0)
-    info->turnaround_time = (int)(now - p->ctime);
   else
-    info->turnaround_time = -1;
+    info->turnaround_time = (int)(now - p->ctime);
   info->waiting_time = (int)p->total_wait;
   safestrcpy(info->name, p->name, sizeof(info->name));
-}
-
-// Current global tick count, without holding tickslock while
-// taking any process lock (the lock order established in Step 4).
-static uint
-mlfq_now(void)
-{
-  uint now;
-
-  acquire(&tickslock);
-  now = ticks;
-  release(&tickslock);
-  return now;
 }
 
 // getpinfo(struct pstat*) system call: copy one pinfo entry per

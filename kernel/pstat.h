@@ -4,12 +4,13 @@
 // file defines the ABI; kernel and user code must include it
 // rather than redeclaring the structures.
 //
-// Times are in ticks (roughly 0.1s each).  A derived time of -1
-// means "not known yet" -- for example response_time before a
-// process has ever run.  The raw timestamp/counter fields are
-// captured in Step 7; until then they read as their initial values
-// (ctime/etime/total_* = 0, first_run = -1, num_switches = 0) and
-// the derived times report -1 where they cannot be computed.
+// Times are in ticks (roughly 0.1s each).  ctime is stamped in
+// allocproc(), first_run on first dispatch, etime on exit;
+// num_switches counts dispatches, total_run is charged one tick
+// per timer tick spent RUNNING and total_wait one per global tick
+// spent RUNNABLE (tick-granularity sampling, so partial ticks are
+// rounded).  A derived time of -1 means "not known yet" -- for
+// example response_time before a process has ever run.
 
 #include "types.h"
 #include "param.h"
@@ -27,7 +28,7 @@ struct pinfo {
   int wait_ticks;     // consecutive ticks RUNNABLE but not running
   uint ctime;         // creation tick
   int first_run;      // first dispatch tick, or -1 if never run
-  uint etime;         // exit tick, or 0 if still live
+  uint etime;         // exit tick (valid once state is ZOMBIE)
   uint total_wait;    // cumulative ticks RUNNABLE but not running
   uint total_run;     // cumulative ticks RUNNING
   int num_switches;   // times dispatched by the scheduler
