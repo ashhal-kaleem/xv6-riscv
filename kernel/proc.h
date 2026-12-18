@@ -89,6 +89,18 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  // MLFQ scheduler state (p->lock must be held when using these).
+  // Levels are 0 (highest priority) through 3 (lowest).
+  int mlfq_level;     // Current MLFQ queue level, 0-3
+  int ticks_in_level; // Ticks consumed in the current quantum at mlfq_level
+  int wait_ticks;     // Consecutive ticks spent RUNNABLE but not running
+  uint ctime;         // Creation time, in ticks (set in allocproc)
+  int first_run;      // Tick of first dispatch, or -1 if never run
+  uint etime;         // Exit time, in ticks (set in exit)
+  uint total_wait;    // Cumulative ticks spent RUNNABLE but not running
+  uint total_run;     // Cumulative ticks spent RUNNING
+  int num_switches;   // Number of times dispatched by the scheduler
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

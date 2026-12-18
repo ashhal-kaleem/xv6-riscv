@@ -123,6 +123,20 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+
+  // MLFQ state: new processes start in the highest-priority queue.
+  // (ctime itself is stamped in a later step; initialise it here so a
+  // reused proc slot never exposes the previous occupant's values.)
+  p->mlfq_level = 0;
+  p->ticks_in_level = 0;
+  p->wait_ticks = 0;
+  p->ctime = 0;
+  p->first_run = -1;
+  p->etime = 0;
+  p->total_wait = 0;
+  p->total_run = 0;
+  p->num_switches = 0;
+
   p->state = USED;
 
   // Allocate a trapframe page.
