@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "mlfq.h"
+#include "pstat.h"
 
 struct cpu cpus[NCPU];
 
@@ -711,6 +712,163 @@ mlfq_boost(void)
     }
     release(&p->lock);
   }
+}
+
+// set_priority(pid, level) system call: move a process to the
+// given MLFQ level.  Returns 0 on success, -1 if the level is out
+// of range or no live process has that pid.  The process gets a
+// fresh quantum and a cleared wait counter at its new level, as
+// with aging promotion and boosting, and a RUNNABLE process joins
+// the tail of its new queue (mlfq_move() handles the queue entry
+// atomically under p->lock plus the queue lock; RUNNING and
+// SLEEPING processes hold no entry and are enqueued at the new
+// level when they next become RUNNABLE).  ZOMBIE processes are
+// rejected: they will never run again, so their level is moot.
+int
+mlfq_set_priority(int pid, int level)
+{
+  struct proc *p;
+
+  if (level < 0 || level >= NMLFQ || pid <= 0)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      p->wait_ticks = 0;
+      p->ticks_in_level = 0;
+      mlfq_move(p, level);
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+// Fill one pinfo entry from p.  Caller must hold p->lock.  now is
+// the current global tick count, read before the scan.
+static void
+mlfq_fill_pinfo(struct proc *p, struct pinfo *info, uint now)
+{
+  memset(info, 0, sizeof(*info));
+  info->inuse = (p->state != UNUSED);
+  if (!info->inuse)
+    return;
+  info->pid = p->pid;
+  info->state = p->state;
+  info->level = p->mlfq_level;
+  info->ticks_in_level = p->ticks_in_level;
+  info->wait_ticks = p->wait_ticks;
+  info->ctime = p->ctime;
+  info->first_run = p->first_run;
+  info->etime = p->etime;
+  info->total_wait = p->total_wait;
+  info->total_run = p->total_run;
+  info->num_switches = p->num_switches;
+  info->response_time =
+      (p->first_run >= 0) ? p->first_run - (int)p->ctime : -1;
+  if (p->etime != 0)
+    info->turnaround_time = (int)(p->etime - p->ctime);
+  else if (p->ctime != 0)
+    info->turnaround_time = (int)(now - p->ctime);
+  else
+    info->turnaround_time = -1;
+  info->waiting_time = (int)p->total_wait;
+  safestrcpy(info->name, p->name, sizeof(info->name));
+}
+
+// Current global tick count, without holding tickslock while
+// taking any process lock (the lock order established in Step 4).
+static uint
+mlfq_now(void)
+{
+  uint now;
+
+  acquire(&tickslock);
+  now = ticks;
+  release(&tickslock);
+  return now;
+}
+
+// getpinfo(struct pstat*) system call: copy one pinfo entry per
+// proc-table slot to user space.  Entries are copied one at a
+// time from a small kernel buffer -- a whole struct pstat is
+// larger than a kernel stack page -- each filled under that
+// process's lock and copied out after releasing it, so copyout()
+// never runs with a process lock held.  See pstat.h for the
+// snapshot semantics.  Returns 0, or -1 if the user address is
+// not writable.
+int
+mlfq_getpinfo(uint64 user_addr)
+{
+  struct proc *p;
+  struct pinfo info;
+  uint now = mlfq_now();
+  int i = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++, i++) {
+    acquire(&p->lock);
+    mlfq_fill_pinfo(p, &info, now);
+    release(&p->lock);
+    if (copyout(myproc()->pagetable, myproc()->sz,
+                user_addr + i * sizeof(info), (char *)&info,
+                sizeof(info)) < 0)
+      return -1;
+  }
+  return 0;
+}
+
+// get_sched_stats(struct sched_stats*) system call: system-wide
+// averages and per-queue occupancy.  Averages are computed from
+// the same per-entry snapshot discipline as getpinfo(): one
+// p->lock at a time, no lock held across copyout().
+int
+mlfq_get_sched_stats(uint64 user_addr)
+{
+  struct sched_stats stats;
+  struct proc *p;
+  uint now = mlfq_now();
+  int level;
+  int wait_sum = 0, turn_sum = 0, resp_sum = 0;
+  int turn_n = 0, resp_n = 0;
+
+  memset(&stats, 0, sizeof(stats));
+  stats.ticks = now;
+  for (level = 0; level < NMLFQ; level++)
+    stats.queue_occupancy[level] = mlfq_occupancy(level);
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    struct pinfo info;
+
+    acquire(&p->lock);
+    mlfq_fill_pinfo(p, &info, now);
+    release(&p->lock);
+
+    if (!info.inuse || info.state == ZOMBIE)
+      continue;
+    stats.num_procs++;
+    stats.total_switches += info.num_switches;
+    wait_sum += info.waiting_time;
+    if (info.turnaround_time >= 0) {
+      turn_sum += info.turnaround_time;
+      turn_n++;
+    }
+    if (info.response_time >= 0) {
+      resp_sum += info.response_time;
+      resp_n++;
+    }
+  }
+
+  stats.avg_waiting_time =
+      stats.num_procs > 0 ? wait_sum / stats.num_procs : -1;
+  stats.avg_turnaround_time = turn_n > 0 ? turn_sum / turn_n : -1;
+  stats.avg_response_time = resp_n > 0 ? resp_sum / resp_n : -1;
+
+  if (copyout(myproc()->pagetable, myproc()->sz, user_addr,
+              (char *)&stats, sizeof(stats)) < 0)
+    return -1;
+  return 0;
 }
 
 // A fork child's very first scheduling by scheduler()

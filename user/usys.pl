@@ -43,3 +43,6 @@ entry("sbrk");
 entry("pause");
 entry("uptime");
 entry("sync");
+entry("set_priority");
+entry("getpinfo");
+entry("get_sched_stats");

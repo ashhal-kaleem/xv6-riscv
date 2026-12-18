@@ -110,3 +110,35 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// MLFQ scheduler system calls.  The work lives in proc.c, next to
+// the scheduler state it manipulates; these wrappers only fetch
+// arguments.
+
+uint64
+sys_set_priority(void)
+{
+  int pid, level;
+
+  argint(0, &pid);
+  argint(1, &level);
+  return mlfq_set_priority(pid, level);
+}
+
+uint64
+sys_getpinfo(void)
+{
+  uint64 addr;
+
+  argaddr(0, &addr);
+  return mlfq_getpinfo(addr);
+}
+
+uint64
+sys_get_sched_stats(void)
+{
+  uint64 addr;
+
+  argaddr(0, &addr);
+  return mlfq_get_sched_stats(addr);
+}

@@ -1,6 +1,8 @@
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
+struct pstat;
+struct sched_stats;
 
 // system calls
 int fork(void);
@@ -25,6 +27,9 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+int set_priority(int pid, int level);
+int getpinfo(struct pstat *);
+int get_sched_stats(struct sched_stats *);
 
 // ulib.c
 int stat(const char *, struct stat *);
