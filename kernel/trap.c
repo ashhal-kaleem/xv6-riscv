@@ -172,11 +172,24 @@ kerneltrap()
 void
 clockintr()
 {
+  // Only CPU 0 advances the global tick counter, so the work below
+  // (waking pause() sleepers and aging RUNNABLE processes) happens
+  // exactly once per global tick, not once per CPU timer interrupt.
   if (cpuid() == 0) {
+    // tickslock protects only the counter itself.  It is released
+    // before wakeup() and mlfq_age(), both of which acquire process
+    // locks: holding tickslock while taking p->lock would add a
+    // tickslock -> p->lock edge to the lock order for no benefit,
+    // and sys_pause() already relies on the sleep_prepare()/chan
+    // protocol, so a wakeup that lands between its tickslock
+    // release and sleep() is not lost (sleep() sees chan == 0 and
+    // returns, and the loop re-checks the tick count).
     acquire(&tickslock);
     ticks++;
-    wakeup(&ticks);
     release(&tickslock);
+
+    wakeup(&ticks);
+    mlfq_age();
   }
 
   // ask for the next timer interrupt. this also clears

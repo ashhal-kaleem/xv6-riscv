@@ -21,6 +21,14 @@
 
 #define NMLFQ 4 // number of MLFQ priority levels, 0 (highest) to 3
 
+// Aging threshold, in ticks: a RUNNABLE process that has waited
+// more than this many consecutive ticks without running is promoted
+// one level (never above Q0).  At roughly 0.1s per tick this is
+// about 3 seconds per promotion, so even a Q3 process reaches Q0
+// after roughly 9 seconds of continuous waiting and cannot starve
+// indefinitely under higher-priority work.
+#define MLFQ_AGE_LIMIT 30
+
 struct proc;
 
 // Initialise the queues.  Called once from procinit(), before any

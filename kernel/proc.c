@@ -619,6 +619,62 @@ mlfq_timer_tick(void)
   release(&p->lock);
 }
 
+// Aging, called once per global tick from clockintr() on CPU 0,
+// after tickslock has been released (see trap.c).  Every RUNNABLE
+// process has waited one more tick; a process that has waited more
+// than MLFQ_AGE_LIMIT consecutive ticks is promoted one level, so
+// strict priority cannot starve low-queue processes forever: a Q3
+// process reaches Q2, Q1 and then Q0 after successive aging
+// intervals if it still has not run.
+//
+// Only RUNNABLE processes age.  RUNNING processes are receiving CPU
+// time, and SLEEPING processes are waiting for an event, not for
+// the CPU; ageing either would let a process climb queues without
+// ever having been denied the CPU.  wait_ticks is reset on dispatch
+// (scheduler()), so it counts consecutive ticks spent RUNNABLE
+// without running, and it is reset again on promotion so each level
+// must be waited out in full.  Promotion also resets
+// ticks_in_level: the process starts its higher queue with that
+// queue's full quantum, rather than carrying over quantum already
+// consumed at the lower level.
+//
+// Locking: one p->lock at a time, with the queue lock taken inside
+// mlfq_move() after it, preserving the established order
+// (p->lock before the queue lock).  No other lock is held here --
+// in particular not tickslock -- and no lock is acquired while
+// holding the queue lock, so this scan cannot invert against
+// wakeup(), scheduler() or the enqueue paths.  Running in timer
+// interrupt context on CPU 0 is safe for the same reason wakeup()
+// is: acquiring a spinlock disables interrupts on the local CPU,
+// so this scan never interrupts a lock holder on CPU 0, and lock
+// holders on other CPUs keep making progress while it waits.
+void
+mlfq_age(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      p->wait_ticks++;
+      if (p->wait_ticks > MLFQ_AGE_LIMIT) {
+        p->wait_ticks = 0;
+        if (p->mlfq_level > 0) {
+          p->ticks_in_level = 0;
+          // Queued (RUNNABLE), so mlfq_move() also moves the queue
+          // entry to the tail of the higher queue, atomically
+          // under p->lock plus the queue lock.
+          mlfq_move(p, p->mlfq_level - 1);
+        }
+        // Already in Q0: never promote above Q0.  wait_ticks was
+        // still reset above, so the counter cannot overflow or
+        // trigger repeated work while the process waits in Q0.
+      }
+    }
+    release(&p->lock);
+  }
+}
+
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
 void
