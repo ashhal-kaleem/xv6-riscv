@@ -675,6 +675,44 @@ mlfq_age(void)
   }
 }
 
+// Periodic priority boost, called from clockintr() on CPU 0 every
+// MLFQ_BOOST_INTERVAL ticks, after tickslock has been released
+// (see trap.c).  Every live process is reset to Q0 with a fresh
+// quantum and a cleared wait counter.
+//
+// Unlike aging, boosting applies in every state, not just
+// RUNNABLE: a SLEEPING process boosted to Q0 is enqueued in Q0
+// when it wakes, and a RUNNING process continues with a fresh Q0
+// quantum.  Only the queue entry differs by state, and
+// mlfq_move() handles both cases (queued RUNNABLE processes are
+// moved to the tail of Q0; RUNNING and SLEEPING processes hold no
+// entry, so only their level changes).  Processes already in Q0
+// keep their queue position, so existing Q0 FIFO order is
+// preserved and boosted processes join behind them in proc-table
+// scan order.  UNUSED slots are skipped; a ZOMBIE will never run
+// again, so its level is irrelevant and left alone.
+//
+// Locking is identical to mlfq_age(): one p->lock at a time, the
+// queue lock taken inside mlfq_move() after it, and no other lock
+// held -- in particular not tickslock.
+void
+mlfq_boost(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING ||
+        p->state == SLEEPING) {
+      p->wait_ticks = 0;
+      p->ticks_in_level = 0;
+      if (p->mlfq_level != 0)
+        mlfq_move(p, 0);
+    }
+    release(&p->lock);
+  }
+}
+
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
 void

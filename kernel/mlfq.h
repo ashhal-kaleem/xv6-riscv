@@ -29,6 +29,15 @@
 // indefinitely under higher-priority work.
 #define MLFQ_AGE_LIMIT 30
 
+// Priority-boost interval, in ticks: every this many ticks all
+// processes are reset to Q0.  At roughly 0.1s per tick this is
+// about every 10 seconds.  Boosting is the second starvation
+// defence alongside aging, and also the mechanism that lets a
+// process whose behaviour changes (for example a CPU-bound job
+// that becomes interactive) be treated as interactive again
+// without waiting to age up one level at a time.
+#define MLFQ_BOOST_INTERVAL 100
+
 struct proc;
 
 // Initialise the queues.  Called once from procinit(), before any

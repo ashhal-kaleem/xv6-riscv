@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "mlfq.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -173,23 +174,31 @@ void
 clockintr()
 {
   // Only CPU 0 advances the global tick counter, so the work below
-  // (waking pause() sleepers and aging RUNNABLE processes) happens
+  // (waking pause() sleepers, aging and priority boosting) happens
   // exactly once per global tick, not once per CPU timer interrupt.
   if (cpuid() == 0) {
     // tickslock protects only the counter itself.  It is released
-    // before wakeup() and mlfq_age(), both of which acquire process
-    // locks: holding tickslock while taking p->lock would add a
-    // tickslock -> p->lock edge to the lock order for no benefit,
-    // and sys_pause() already relies on the sleep_prepare()/chan
-    // protocol, so a wakeup that lands between its tickslock
-    // release and sleep() is not lost (sleep() sees chan == 0 and
-    // returns, and the loop re-checks the tick count).
+    // before wakeup(), mlfq_age() and mlfq_boost(), all of which
+    // acquire process locks: holding tickslock while taking
+    // p->lock would add a tickslock -> p->lock edge to the lock
+    // order for no benefit, and sys_pause() already relies on the
+    // sleep_prepare()/chan protocol, so a wakeup that lands
+    // between its tickslock release and sleep() is not lost
+    // (sleep() sees chan == 0 and returns, and the loop re-checks
+    // the tick count).
     acquire(&tickslock);
     ticks++;
+    int boost = (ticks % MLFQ_BOOST_INTERVAL == 0);
     release(&tickslock);
 
     wakeup(&ticks);
-    mlfq_age();
+    // On a boost tick every process is reset to Q0 with its wait
+    // counter cleared, which subsumes that tick's aging step, so
+    // run one or the other rather than both.
+    if (boost)
+      mlfq_boost();
+    else
+      mlfq_age();
   }
 
   // ask for the next timer interrupt. this also clears
