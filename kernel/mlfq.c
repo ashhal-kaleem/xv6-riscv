@@ -200,6 +200,23 @@ mlfq_move(struct proc *p, int new_level)
 }
 
 int
+mlfq_higher_queued(int level)
+{
+  int higher, found;
+
+  if (level < 0 || level >= NMLFQ)
+    panic("mlfq_higher_queued: bad level");
+  acquire(&mlfq_lock);
+  found = 0;
+  for (higher = 0; higher < level; higher++) {
+    if (mlfq_queues[higher].count > 0)
+      found = 1;
+  }
+  release(&mlfq_lock);
+  return found;
+}
+
+int
 mlfq_occupancy(int level)
 {
   int count;

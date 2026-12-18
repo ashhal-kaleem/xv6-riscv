@@ -56,6 +56,13 @@ int mlfq_remove(struct proc *p);
 // slightly different ones.  Caller must hold p->lock.
 void mlfq_move(struct proc *p, int new_level);
 
+// Is any process queued at a level higher than the given level?
+// The timer tick uses this to pre-empt a running process promptly
+// when higher-priority work becomes RUNNABLE, instead of letting it
+// run to the end of its quantum.  Takes only the queue lock, so it
+// may be called with the running process's p->lock held.
+int mlfq_higher_queued(int level);
+
 // Number of processes currently queued at a level, and in total.
 // Used for scheduler statistics; takes only the queue lock.
 int mlfq_occupancy(int level);

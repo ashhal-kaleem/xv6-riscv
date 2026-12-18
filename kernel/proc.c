@@ -171,6 +171,12 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  // Only RUNNABLE processes are queued, and a process being freed is
+  // USED (allocation failure) or ZOMBIE, so it must not be in a
+  // queue.  Check rather than silently dequeue, to catch any path
+  // that breaks the queue invariant.
+  if (mlfq_remove(p))
+    panic("freeproc: queued proc");
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -241,7 +247,9 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  // First process: starts in Q0 like every new process.
   p->state = RUNNABLE;
+  mlfq_enqueue(p);
 
   release(&p->lock);
 }
@@ -314,7 +322,11 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  // New processes start in Q0 (mlfq_level set by allocproc),
+  // regardless of the parent's level: a forked child has not yet
+  // shown itself to be CPU-bound.
   np->state = RUNNABLE;
+  mlfq_enqueue(np);
   release(&np->lock);
 
   return pid;
@@ -370,6 +382,11 @@ kexit(int status)
 
   acquire(&p->lock);
 
+  // The exiting process is RUNNING, so it is not in any queue, and
+  // as a ZOMBIE it must not acquire a queue entry.  Verify the
+  // invariant instead of dequeuing silently.
+  if (mlfq_remove(p))
+    panic("kexit: queued proc");
   p->xstate = status;
   p->state = ZOMBIE;
 
@@ -434,13 +451,24 @@ kwait(uint64 addr)
   }
 }
 
-// Per-CPU process scheduler.
+// Per-CPU MLFQ scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
-//  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler.
+//  - dequeue the head of the highest-priority non-empty queue
+//    (Q0 first, then Q1, Q2, Q3), so higher-priority work always
+//    runs before lower-priority work;
+//  - lock that process and revalidate its state;
+//  - swtch to start running it;
+//  - eventually that process transfers control via swtch back to
+//    the scheduler, having already set its new state and, if it
+//    became RUNNABLE again, re-enqueued itself (see yield(),
+//    mlfq_timer_tick(), sleep() and kexit()).
+//
+// SMP safety: mlfq_dequeue_highest() removes the process from its
+// queue under the queue lock, so two CPUs can never dequeue the
+// same process.  The queue lock is released before p->lock is
+// acquired, preserving the lock order (p->lock before the queue
+// lock) used by every enqueue path.
 void
 scheduler(void)
 {
@@ -457,31 +485,44 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+    p = mlfq_dequeue_highest();
+    if (p == 0) {
+      // Nothing RUNNABLE on any queue; stop running on this core
+      // until an interrupt.  The timer interrupt arrives every
+      // tick, so a process enqueued by a wakeup on another CPU is
+      // picked up within a tick even without an IPI.
       asm volatile("wfi");
+      continue;
     }
+
+    // The process was dequeued without its lock held, so its state
+    // must be revalidated under p->lock before dispatch.  With the
+    // queue invariant intact (exactly one entry per RUNNABLE
+    // process, none for other states) it is still RUNNABLE; if it
+    // somehow is not, drop the stale entry rather than dispatch a
+    // non-RUNNABLE process or requeue it in a state that must not
+    // be queued.
+    acquire(&p->lock);
+    if (p->state != RUNNABLE) {
+      release(&p->lock);
+      continue;
+    }
+
+    // Switch to chosen process.  It is the process's job
+    // to release its lock and then reacquire it
+    // before jumping back to us.
+    p->state = RUNNING;
+    p->wait_ticks = 0;
+    c->proc = p;
+    swtch(&c->context, &p->context);
+
+    // Don't re-enable interrupts on release.
+    mycpu()->intena = 0;
+
+    // Process is done running for now.
+    // It should have changed its p->state before coming back.
+    c->proc = 0;
+    release(&p->lock);
   }
 }
 
@@ -512,14 +553,69 @@ sched(void)
   mycpu()->intena = intena;
 }
 
-// Give up the CPU for one scheduling round.
+// Voluntarily give up the CPU.  This is not quantum expiration:
+// the process keeps its level and its ticks_in_level, so it resumes
+// with the remainder of its quantum and is demoted only once it has
+// actually consumed the full quantum at this level.  Preserving
+// ticks_in_level (rather than resetting it) also stops a process
+// from avoiding demotion forever by yielding just before its
+// quantum expires.
 void
 yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  mlfq_enqueue(p);
   sched();
+  release(&p->lock);
+}
+
+// Timer tick for the process running on this CPU, called from
+// usertrap() and kerneltrap() on a timer interrupt.  Each CPU's
+// timer fires once per tick, so the running process is charged one
+// tick of its quantum here; the global ticks counter, incremented
+// only on CPU 0 in clockintr(), is a separate wall-clock measure.
+//
+// Pre-emption rules, in order:
+//  - Quantum expired: demote one level (Q3 stays in Q3), reset
+//    ticks_in_level, and requeue at the tail of the new level.
+//    This is the only path that demotes.
+//  - Higher-priority work is queued: pre-empt without demoting and
+//    without resetting ticks_in_level, requeueing at the tail of
+//    the current level, so strict priority is honoured promptly
+//    rather than at quantum expiry.
+//  - Otherwise keep running: a process runs for its full quantum
+//    unless it blocks, yields, exits, or higher-priority work
+//    arrives.  In particular there is no round-robin pre-emption
+//    within a level before the quantum expires.
+void
+mlfq_timer_tick(void)
+{
+  struct proc *p = myproc();
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  p->ticks_in_level++;
+
+  if (p->ticks_in_level >= mlfq_quantum(p->mlfq_level)) {
+    int new_level = p->mlfq_level + 1;
+    if (new_level >= NMLFQ)
+      new_level = NMLFQ - 1;
+    p->ticks_in_level = 0;
+    // The running process is not queued, so mlfq_move() only
+    // updates its level; enqueue then places it in that queue.
+    mlfq_move(p, new_level);
+    p->state = RUNNABLE;
+    mlfq_enqueue(p);
+    sched();
+  } else if (mlfq_higher_queued(p->mlfq_level)) {
+    p->state = RUNNABLE;
+    mlfq_enqueue(p);
+    sched();
+  }
   release(&p->lock);
 }
 
@@ -581,6 +677,12 @@ sleep(void)
 
   acquire(&p->lock);
   if (p->chan != 0) {
+    // Blocking is not quantum expiration: the process keeps its
+    // level and ticks_in_level (see yield()), and as a SLEEPING
+    // process it holds no queue entry.  It is enqueued again by
+    // wakeup() or kkill() when it becomes RUNNABLE.
+    if (mlfq_remove(p))
+      panic("sleep: queued proc");
     p->state = SLEEPING;
     sched();
   }
@@ -601,9 +703,15 @@ wakeup(void *chan)
       p->chan = 0;
 
       // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
+      // go to sleep, also set it back to RUNNABLE and enqueue it at
+      // the tail of its level's queue.  It keeps the level and
+      // remaining quantum it had when it blocked.  A process that
+      // had not yet slept (still RUNNING, chan just cleared) is
+      // not enqueued: RUNNING processes hold no queue entry, and
+      // sleep() will see chan == 0 and return without sleeping.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+        mlfq_enqueue(p);
       }
     }
     release(&p->lock);
@@ -626,8 +734,12 @@ kkill(int pid)
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
-        // Wake process from sleep().
+        // Wake process from sleep(), enqueueing it like wakeup()
+        // does.  A RUNNABLE victim is already queued exactly once
+        // and a RUNNING victim holds no entry, so neither needs
+        // enqueueing here.
         p->state = RUNNABLE;
+        mlfq_enqueue(p);
       }
       release(&p->lock);
       return 0;

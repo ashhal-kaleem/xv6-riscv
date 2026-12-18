@@ -81,9 +81,13 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
+  // On a timer interrupt, charge the running process one tick of
+  // its MLFQ quantum.  mlfq_timer_tick() pre-empts (and demotes)
+  // only on quantum expiration, or pre-empts without demoting if
+  // higher-priority work is queued; otherwise the process keeps
+  // the CPU for the rest of its quantum.
   if (which_dev == 2)
-    yield();
+    mlfq_timer_tick();
 
   prepare_return();
 
@@ -153,11 +157,13 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // give up the CPU if this is a timer interrupt.
+  // On a timer interrupt, charge the running process one tick of
+  // its MLFQ quantum, as in usertrap().  Time spent in the kernel
+  // on a process's behalf counts towards its quantum.
   if (which_dev == 2 && myproc() != 0)
-    yield();
+    mlfq_timer_tick();
 
-  // the yield() may have caused some traps to occur,
+  // the timer tick may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
   w_sepc(sepc);
   w_sstatus(sstatus);
