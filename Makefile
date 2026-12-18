@@ -152,6 +152,11 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
+	$U/_wl_cpu\
+	$U/_wl_io\
+	$U/_wl_mixed\
+	$U/_wl_many\
+	$U/_wl_few\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
